@@ -33,7 +33,7 @@ import {
   getMethemoglobinemiaCap,
   getEpiLimit,
   remainingFraction,
-} from './drugConstants';
+} from './drugConstants.js';   // extension kept so plain Node can import this, not just Vite
 
 const EXPAREL_ID = 'exparel-13-liposomal';
 
