@@ -33,9 +33,7 @@ export const LOCAL_ANESTHETICS = [
     name: 'Lidocaine 2%',
     epiRatio: '1:100,000',
     concentration: 20, // mg/mL (2% = 20mg/mL)
-    // TODO(verify): this file carried no half-life for lidocaine. 120 min is the slow end of
-    // the commonly cited 1.5-2 h elimination half-life. Confirm before relying on the
-    // time-adjusted figure for lidocaine.
+    // 120 min: the slow end of the 1.5-2 h elimination half-life, confirmed by the author.
     halfLifeMin: 120,
     // Adult defaults (backward compatible)
     maxDosePerKg: 7,
