@@ -1,15 +1,18 @@
 import React, { useState, useMemo } from 'react';
-import { Plus, Trash2, Minus, X, Info, AlertTriangle } from 'lucide-react';
+import { Plus, Trash2, Minus, X, Info, AlertTriangle, Clock } from 'lucide-react';
 import {
   LOCAL_ANESTHETICS,
   EPI_RATIOS,
   isDrugAvailable,
   getDrugRestrictionReason,
   getEffectiveMrd,
+  getEffectiveMaxMg,
+  getContraindication,
   getMethemoglobinemiaCap,
   getEpiLimit,
   getDrugWarnings,
 } from '../data/drugConstants';
+import { computeBurden, flattenRounds } from '../data/burden';
 import GasGauge from './GasGauge';
 import VerificationBanner from './VerificationBanner';
 
@@ -19,21 +22,41 @@ const INITIAL_CARPULES = LOCAL_ANESTHETICS.reduce((acc, drug) => ({
   [drug.id]: { [drug.defaultEpiRatio || 'plain']: 0 }
 }), {});
 
+// Doses are grouped into rounds, each with the minutes elapsed since the first. One round
+// is the ordinary case and looks exactly as it always did; a second one appears only when
+// the clinician asks for it, on a case long enough for elimination to matter.
+const INITIAL_ROUNDS = [{ atMinutes: 0, carpules: INITIAL_CARPULES }];
+
 // Get total carpules for a drug across all concentrations
 const getTotalCarpules = (drugEntry) =>
   Object.values(drugEntry || {}).reduce((sum, c) => sum + c, 0);
 
+// The same across every round of the appointment
+const getAppointmentCount = (rounds, drugId) =>
+  (rounds || []).reduce((sum, r) => sum + getTotalCarpules(r.carpules[drugId]), 0);
+
 // Get active (non-zero) concentration entries for a drug
 const getActiveConcentrations = (drugEntry) =>
   Object.entries(drugEntry || {}).filter(([, count]) => count > 0);
+
+// "2 h 40 min", "45 min"
+const fmtElapsed = (min) => {
+  const m = Math.max(0, Math.round(min || 0));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem ? `${h} h ${rem} min` : `${h} h`;
+};
 
 export default function LocalAnesthesiaCalculator({
   weightKg, isCardiac, isPregnant, patientType, ageMonths, mrdStandard,
   hepaticStatus, renalImpairment, isDarkMode, resetKey
 }) {
 
-  // Carpule counts: { drugId: { epiRatio: count } }
-  const [drugCarpules, setDrugCarpules] = useState(INITIAL_CARPULES);
+  // Doses by round: [{ atMinutes, carpules: { drugId: { epiRatio: count } } }]
+  const [rounds, setRounds] = useState(INITIAL_ROUNDS);
+  // The round the +/- buttons write into
+  const [activeRound, setActiveRound] = useState(0);
 
   // Track which drugs have expanded concentration rows
   const [expandedConcentrations, setExpandedConcentrations] = useState({});
@@ -42,53 +65,67 @@ export default function LocalAnesthesiaCalculator({
   const [lastResetKey, setLastResetKey] = useState(resetKey);
   if (resetKey !== lastResetKey) {
     setLastResetKey(resetKey);
-    setDrugCarpules(INITIAL_CARPULES);
+    setRounds(INITIAL_ROUNDS);
+    setActiveRound(0);
     setExpandedConcentrations({});
   }
+
+  const current = rounds[activeRound] || rounds[0];
+  const drugCarpules = current.carpules;
 
   const isPediatric = patientType === 'pediatric';
 
   // All drugs are always shown — restricted ones are greyed out
   const visibleDrugs = LOCAL_ANESTHETICS;
 
-  // Flatten all drug+concentration entries for dose calculation
-  const addedDrugs = useMemo(() => {
-    const entries = [];
-    visibleDrugs.forEach(drug => {
-      const drugEntry = drugCarpules[drug.id] || {};
-      Object.entries(drugEntry).forEach(([ratio, count]) => {
-        if (count > 0) {
-          const epiConc = ratio === 'plain' ? 0 : (EPI_RATIOS[ratio] || 0);
-          const volumeMl = count * drug.carpuleSize;
-          entries.push({
-            drugId: drug.id,
-            epiRatio: ratio,
-            drugName: drug.name,
-            carpuleCount: count,
-            volumeMl,
-            mgDelivered: volumeMl * drug.concentration,
-            epiDelivered: volumeMl * epiConc,
-            color: drug.color
-          });
-        }
-      });
-    });
-    return entries;
-  }, [drugCarpules, visibleDrugs]);
+  // Every dose of the appointment, across all rounds
+  const addedDrugs = useMemo(() => flattenRounds(rounds), [rounds]);
+
+  // Write into whichever round is active
+  const updateActive = (fn) => {
+    setRounds(prev => prev.map((r, i) => (i === activeRound ? { ...r, carpules: fn(r.carpules) } : r)));
+  };
 
   // Add/remove carpule for a specific drug + concentration
   const addCarpule = (drugId, epiRatio, amount = 1) => {
-    if (!weightKg || weightKg <= 0) return;
-    setDrugCarpules(prev => {
+    // A cap-only drug (Exparel) needs no weight to have a ceiling, so it can be counted
+    // before a weight is entered; everything else is weight-based.
+    const drug = LOCAL_ANESTHETICS.find(d => d.id === drugId);
+    const needsWeight = getEffectiveMrd(drug, patientType, mrdStandard).maxDosePerKg != null;
+    if (needsWeight && (!weightKg || weightKg <= 0)) return;
+    updateActive(prev => {
       const drugEntry = { ...(prev[drugId] || {}) };
       drugEntry[epiRatio] = Math.max(0, (drugEntry[epiRatio] || 0) + amount);
       return { ...prev, [drugId]: drugEntry };
     });
   };
 
+  // A later round, for a case long enough that elimination matters
+  const addRound = () => {
+    setRounds(prev => {
+      const last = prev[prev.length - 1];
+      const next = [...prev, { atMinutes: (last.atMinutes || 0) + 60, carpules: INITIAL_CARPULES }];
+      setActiveRound(next.length - 1);
+      return next;
+    });
+  };
+
+  const removeRound = (index) => {
+    setRounds(prev => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((_, i) => i !== index);
+      setActiveRound(a => Math.min(a, next.length - 1));
+      return next;
+    });
+  };
+
+  const setRoundTime = (index, minutes) => {
+    setRounds(prev => prev.map((r, i) => (i === index ? { ...r, atMinutes: Math.max(0, minutes || 0) } : r)));
+  };
+
   // Add a new concentration row to a drug
   const addConcentration = (drugId, ratio) => {
-    setDrugCarpules(prev => {
+    updateActive(prev => {
       const drugEntry = { ...(prev[drugId] || {}) };
       if (!(ratio in drugEntry)) {
         drugEntry[ratio] = 0;
@@ -103,7 +140,7 @@ export default function LocalAnesthesiaCalculator({
 
   // Remove a non-default concentration row from a drug
   const removeConcentration = (drugId, ratio) => {
-    setDrugCarpules(prev => {
+    updateActive(prev => {
       const drugEntry = { ...(prev[drugId] || {}) };
       delete drugEntry[ratio];
       return { ...prev, [drugId]: drugEntry };
@@ -115,69 +152,21 @@ export default function LocalAnesthesiaCalculator({
   };
 
   const clearAll = () => {
-    setDrugCarpules(INITIAL_CARPULES);
+    setRounds(INITIAL_ROUNDS);
+    setActiveRound(0);
     setExpandedConcentrations({});
   };
 
-  // Calculate cumulative toxicity
-  const calculations = useMemo(() => {
-    const epiLimit = getEpiLimit(patientType, isCardiac, isPregnant, weightKg);
-
-    if (!weightKg || weightKg <= 0 || addedDrugs.length === 0) {
-      return { totalFraction: 0, totalEpi: 0, epiFraction: 0, epiLimit, byDrug: [], metHb: { percent: 0, mg: 0, cap: 0, drugName: null }, activeDrugCount: 0 };
-    }
-
-    // Group by base drug for fractional toxicity
-    const drugTotals = {};
-    let totalEpi = 0;
-
-    addedDrugs.forEach(entry => {
-      if (!drugTotals[entry.drugId]) {
-        drugTotals[entry.drugId] = { mgDelivered: 0, drugId: entry.drugId, drugName: entry.drugName, color: entry.color };
-      }
-      drugTotals[entry.drugId].mgDelivered += entry.mgDelivered;
-      totalEpi += entry.epiDelivered;
-    });
-
-    let totalFraction = 0;
-    let metHb = { percent: 0, mg: 0, cap: 0, drugName: null };
-    const byDrug = [];
-
-    Object.values(drugTotals).forEach(dt => {
-      const drug = LOCAL_ANESTHETICS.find(d => d.id === dt.drugId);
-      const mrd = getEffectiveMrd(drug, patientType, mrdStandard);
-      const effectiveMax = Math.min(mrd.maxDosePerKg * weightKg, mrd.absoluteMax);
-      const fraction = effectiveMax > 0 ? dt.mgDelivered / effectiveMax : 0;
-      totalFraction += fraction;
-
-      // Methemoglobinemia — a separate, prilocaine-specific axis (NOT summed into LAST).
-      const metHbCap = getMethemoglobinemiaCap(drug, weightKg, ageMonths);
-      if (metHbCap && metHbCap > 0) {
-        const pct = (dt.mgDelivered / metHbCap) * 100;
-        if (pct > metHb.percent) metHb = { percent: pct, mg: dt.mgDelivered, cap: metHbCap, drugName: dt.drugName };
-      }
-
-      byDrug.push({
-        drugName: dt.drugName,
-        totalMg: dt.mgDelivered.toFixed(1),
-        maxMg: effectiveMax.toFixed(0),
-        fraction: (fraction * 100).toFixed(1),
-        color: dt.color
-      });
-    });
-
-    const epiFraction = epiLimit > 0 ? (totalEpi / epiLimit) * 100 : 0;
-
-    return {
-      totalFraction: totalFraction * 100,
-      totalEpi,
-      epiFraction,
-      epiLimit,
-      byDrug,
-      metHb,
-      activeDrugCount: Object.keys(drugTotals).length
-    };
-  }, [addedDrugs, weightKg, isCardiac, isPregnant, patientType, mrdStandard, ageMonths]);
+  // Cumulative burden for the whole appointment. The arithmetic lives in ../data/burden
+  // so it can be tested without rendering, and so the two figures it returns cannot drift
+  // apart: `administeredPct` is the MRD figure that governs, `adjustedPct` the time-adjusted
+  // estimate beside it.
+  const calculations = useMemo(
+    () => computeBurden(rounds, {
+      weightKg, patientType, mrdStandard, ageMonths, isCardiac, isPregnant,
+    }),
+    [rounds, weightKg, patientType, mrdStandard, ageMonths, isCardiac, isPregnant]
+  );
 
   // Drug card color helper
   const getDrugColors = (color) => {
@@ -192,9 +181,11 @@ export default function LocalAnesthesiaCalculator({
   };
 
   const metHbPct = calculations.metHb?.percent || 0;
-  const summaryColor = calculations.totalFraction > 80 || calculations.epiFraction > 80 || metHbPct > 100
-    ? 'red' : calculations.totalFraction > 50 || calculations.epiFraction > 50 || metHbPct > 80
+  // Keyed to the ADMINISTERED figure. Time passing must never turn the gauge green.
+  const summaryColor = calculations.administeredPct > 80 || calculations.epiPct > 80 || metHbPct > 100
+    ? 'red' : calculations.administeredPct > 50 || calculations.epiPct > 50 || metHbPct > 80
     ? 'amber' : 'emerald';
+  const showAdjusted = calculations.anyDecay && calculations.elapsedMinutes > 0;
 
   // Render a single concentration row with +/- buttons
   const renderConcentrationRow = (drug, epiRatio, count, isDefault) => {
@@ -203,6 +194,10 @@ export default function LocalAnesthesiaCalculator({
     const volumeMl = count * drug.carpuleSize;
     const mgDelivered = volumeMl * drug.concentration;
     const epiDelivered = volumeMl * epiConc;
+    // A cap-only drug has a ceiling without a weight, so its counter stays live
+    const needsWeight = getEffectiveMrd(drug, patientType, mrdStandard).maxDosePerKg != null;
+    const blocked = needsWeight && !weightKg;
+    const inMl = drug.unit === 'mL';
 
     return (
       <div key={`${drug.id}-${epiRatio}`} className="flex items-center gap-2">
@@ -219,16 +214,16 @@ export default function LocalAnesthesiaCalculator({
               <X className="w-3 h-3" />
             </button>
           )}
-          <span>{isPlain ? 'Plain' : `Epi ${epiRatio}`}</span>
+          <span>{inMl ? 'Volume' : isPlain ? 'Plain' : `Epi ${epiRatio}`}</span>
         </div>
 
         {/* Counter */}
         <button
           onClick={() => addCarpule(drug.id, epiRatio, -1)}
-          disabled={count === 0 || !weightKg}
-          aria-label={`Remove one ${drug.name} ${epiRatio} carpule`}
+          disabled={count === 0 || blocked}
+          aria-label={`Remove one ${inMl ? 'mL' : 'carpule'} of ${drug.name}`}
           className={`w-10 h-10 rounded-lg text-lg font-bold flex items-center justify-center btn-press focus:outline-none focus:ring-2 focus:ring-blue-500/50 ${
-            count === 0 || !weightKg
+            count === 0 || blocked
               ? isDarkMode ? 'bg-or-dark-700/50 text-slate-600 cursor-not-allowed' : 'bg-slate-100 text-slate-300 cursor-not-allowed'
               : isDarkMode ? 'bg-or-dark-700 text-slate-200 hover:bg-or-dark-600' : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
           }`}
@@ -237,10 +232,12 @@ export default function LocalAnesthesiaCalculator({
         </button>
 
         <div className="flex-1 text-center min-w-[60px]">
-          <div className={`text-xl font-bold font-mono ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{count}</div>
+          <div className={`text-xl font-bold font-mono ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+            {count}{inMl && <span className="text-xs font-normal"> mL</span>}
+          </div>
           {count > 0 && (
             <div className={`text-[10px] ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-              {mgDelivered.toFixed(0)}mg
+              {mgDelivered.toFixed(1)}mg
               {epiDelivered > 0 && (
                 <span className={isDarkMode ? 'text-amber-400/70' : 'text-amber-600'}> · {(epiDelivered * 1000).toFixed(0)}mcg epi</span>
               )}
@@ -250,10 +247,10 @@ export default function LocalAnesthesiaCalculator({
 
         <button
           onClick={() => addCarpule(drug.id, epiRatio, 1)}
-          disabled={!weightKg}
-          aria-label={`Add one ${drug.name} ${epiRatio} carpule`}
+          disabled={blocked}
+          aria-label={`Add one ${inMl ? 'mL' : 'carpule'} of ${drug.name}`}
           className={`w-10 h-10 rounded-lg text-lg font-bold flex items-center justify-center btn-press focus:outline-none focus:ring-2 focus:ring-blue-500/50 ${
-            !weightKg
+            blocked
               ? isDarkMode ? 'bg-or-dark-700/50 text-slate-600 cursor-not-allowed' : 'bg-slate-100 text-slate-300 cursor-not-allowed'
               : isDarkMode ? 'bg-blue-600 text-white hover:bg-blue-500' : 'bg-blue-500 text-white hover:bg-blue-600'
           }`}
@@ -269,18 +266,21 @@ export default function LocalAnesthesiaCalculator({
       {/* Gauges */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4" aria-live="polite" aria-atomic="true">
         <GasGauge
-          percentage={calculations.totalFraction}
+          percentage={calculations.administeredPct}
           label="Cumulative LA Toxicity"
-          sublabel="Fractional rule sum"
+          sublabel="Fractional rule sum - as administered"
+          detail={showAdjusted
+            ? `${calculations.adjustedPct.toFixed(1)}% time-adjusted over ${fmtElapsed(calculations.elapsedMinutes)}`
+            : undefined}
           isDarkMode={isDarkMode}
         />
         <GasGauge
-          percentage={calculations.epiFraction}
+          percentage={calculations.epiPct}
           label="Epinephrine Load"
           sublabel={`Limit: ${calculations.epiLimit.toFixed(3)}mg${
             (isCardiac || isPregnant) ? ' (Reduced)' : ' (Healthy)'
           }`}
-          detail={`${calculations.totalEpi.toFixed(3)}mg (${(calculations.totalEpi * 1000).toFixed(0)} mcg)`}
+          detail={`${calculations.totalEpi.toFixed(3)}mg (${(calculations.totalEpi * 1000).toFixed(0)} mcg) - per appointment, not time-adjusted`}
           isDarkMode={isDarkMode}
         />
       </div>
@@ -295,9 +295,12 @@ export default function LocalAnesthesiaCalculator({
           : isDarkMode ? 'bg-or-dark-800/80 text-slate-400 border border-slate-700/50' : 'bg-white text-slate-400 border border-slate-200'
       }`}>
         <div>
-          <span className="font-mono">{calculations.totalFraction.toFixed(1)}%</span> toxicity
+          <span className="font-mono">{calculations.administeredPct.toFixed(1)}%</span> toxicity
+          {showAdjusted && <>
+            {' ('}<span className="font-mono">{calculations.adjustedPct.toFixed(1)}%</span>{' adj)'}
+          </>}
           {' · '}
-          <span className="font-mono">{(calculations.totalEpi * 1000).toFixed(0)}</span> mcg epi (<span className="font-mono">{calculations.epiFraction.toFixed(0)}%</span>)
+          <span className="font-mono">{(calculations.totalEpi * 1000).toFixed(0)}</span> mcg epi (<span className="font-mono">{calculations.epiPct.toFixed(0)}%</span>)
           {metHbPct > 0 && <>
             {' · '}
             <span className="font-mono">{metHbPct.toFixed(0)}%</span> metHb
@@ -348,8 +351,8 @@ export default function LocalAnesthesiaCalculator({
 
       {/* Verification Banner */}
       <VerificationBanner
-        toxicityPercent={calculations.totalFraction}
-        epiPercent={calculations.epiFraction}
+        toxicityPercent={calculations.administeredPct}
+        epiPercent={calculations.epiPct}
         weightKg={weightKg || 0}
         patientType={patientType}
         isCardiac={isCardiac}
@@ -359,32 +362,121 @@ export default function LocalAnesthesiaCalculator({
         epiLimit={calculations.epiLimit}
         drugSummary={calculations.byDrug.map(d => ({
           drugName: d.drugName,
-          carpuleCount: addedDrugs.filter(e => e.drugName === d.drugName).reduce((s, e) => s + e.carpuleCount, 0),
-          mgDelivered: parseFloat(d.totalMg),
-          percentOfMax: parseFloat(d.fraction)
+          carpuleCount: addedDrugs.filter(e => e.drugId === d.drugId).reduce((s, e) => s + e.count, 0),
+          mgDelivered: d.administeredMg,
+          percentOfMax: d.administeredPct
         }))}
         metHb={calculations.metHb}
         isDarkMode={isDarkMode}
       />
+
+      {/* Label sequencing rules - warnings, not part of any fraction */}
+      {calculations.warnings.length > 0 && (
+        <div className="space-y-2">
+          {calculations.warnings.map(w => (
+            <div key={w.key} className={`rounded-xl p-3 text-xs flex items-start gap-2 border ${
+              isDarkMode
+                ? 'bg-red-500/10 text-red-300 border-red-500/30'
+                : 'bg-red-50 text-red-700 border-red-200'
+            }`}>
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+              <span>{w.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Rounds. Hidden entirely while there is only one, so the ordinary case looks
+          exactly as it always has. */}
+      {rounds.length > 1 && (
+        <div className={`rounded-2xl p-3 border ${
+          isDarkMode ? 'bg-or-dark-800/50 border-slate-700/50' : 'bg-white border-slate-200'
+        }`}>
+          <div className={`text-xs font-medium mb-2 flex items-center gap-1.5 ${
+            isDarkMode ? 'text-slate-400' : 'text-slate-500'
+          }`}>
+            <Clock className="w-3.5 h-3.5" />
+            Doses by time - editing round {activeRound + 1}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {rounds.map((r, i) => (
+              <div key={i} className={`flex items-center gap-1 rounded-lg px-2 py-1 border text-xs ${
+                i === activeRound
+                  ? isDarkMode ? 'bg-blue-500/15 border-blue-500/40 text-blue-300' : 'bg-blue-50 border-blue-300 text-blue-700'
+                  : isDarkMode ? 'bg-or-dark-700/50 border-slate-700 text-slate-400' : 'bg-slate-50 border-slate-200 text-slate-500'
+              }`}>
+                <button
+                  onClick={() => setActiveRound(i)}
+                  className="font-medium focus:outline-none"
+                  aria-label={`Edit round ${i + 1}`}
+                  aria-pressed={i === activeRound}
+                >
+                  Round {i + 1}
+                </button>
+                {i === 0 ? (
+                  <span className="opacity-70">start</span>
+                ) : (
+                  <>
+                    <input
+                      type="number"
+                      min="0"
+                      step="5"
+                      value={r.atMinutes}
+                      onChange={(e) => setRoundTime(i, parseInt(e.target.value, 10))}
+                      aria-label={`Minutes from start for round ${i + 1}`}
+                      className={`w-14 px-1 py-0.5 rounded text-right font-mono focus:outline-none focus:ring-1 focus:ring-blue-500/50 ${
+                        isDarkMode ? 'bg-or-dark-900 text-slate-200 border border-slate-700' : 'bg-white text-slate-700 border border-slate-300'
+                      }`}
+                    />
+                    <span className="opacity-70">min</span>
+                    <button
+                      onClick={() => removeRound(i)}
+                      aria-label={`Remove round ${i + 1}`}
+                      className="opacity-60 hover:opacity-100 hover:text-red-500"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+          <p className={`mt-2 text-[11px] leading-snug ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+            The time-adjusted figure is an estimate of what is still aboard, shown beside the
+            administered total and never in place of it. No label or guideline sanctions
+            exceeding a maximum dose because time has passed. Epinephrine, Exparel and
+            methemoglobinaemia are never time-adjusted.
+          </p>
+        </div>
+      )}
 
       {/* Drug Cards */}
       <div className="grid grid-cols-1 gap-3">
         {visibleDrugs.map(drug => {
           const colors = getDrugColors(drug.color);
           const drugEntry = drugCarpules[drug.id] || {};
-          const totalCount = getTotalCarpules(drugEntry);
+          const roundCount = getTotalCarpules(drugEntry);
+          // The card reports the whole appointment, not just the round being edited
+          const totalCount = getAppointmentCount(rounds, drug.id);
           const mrd = getEffectiveMrd(drug, patientType, mrdStandard);
-          const maxDose = weightKg > 0 ? Math.min(mrd.maxDosePerKg * weightKg, mrd.absoluteMax) : mrd.absoluteMax;
-          const totalMg = Object.entries(drugEntry).reduce((sum, [, count]) => sum + count * drug.carpuleSize * drug.concentration, 0);
+          const maxDose = getEffectiveMaxMg(drug, patientType, mrdStandard, weightKg) || mrd.absoluteMax;
+          const fromBurden = calculations.byDrug.find(d => d.drugId === drug.id);
+          const totalMg = fromBurden ? fromBurden.administeredMg : 0;
+          const adjustedMg = fromBurden ? fromBurden.adjustedMg : 0;
+          const unitLabel = drug.unit === 'mL' ? 'mL' : 'carpule';
           const percentUsed = weightKg > 0 && totalCount > 0 ? (totalMg / maxDose) * 100 : 0;
           // Methemoglobinemia — separate prilocaine-specific axis, surfaced on the card in all modes.
           const metHbCap = getMethemoglobinemiaCap(drug, weightKg, ageMonths);
           const metHbPercent = metHbCap && totalMg > 0 ? (totalMg / metHbCap) * 100 : 0;
           const warnings = isPediatric ? getDrugWarnings(drug, ageMonths, mrdStandard) : [];
+          // A label contraindication withholds the drug outright (Exparel in pregnancy,
+          // PI 5.2); the prilocaine rule below is this app's own long-standing caution.
+          const contraindication = getContraindication(drug, { isPregnant });
           const isDisabledByPregnancy = isPregnant && drug.id === 'prilocaine-4-plain';
           const ageRestriction = isPediatric ? getDrugRestrictionReason(drug, ageMonths) : null;
-          const isDisabled = isDisabledByPregnancy || !!ageRestriction;
-          const disabledReason = isDisabledByPregnancy ? 'Not recommended in pregnancy' : ageRestriction;
+          const isDisabled = !!contraindication || isDisabledByPregnancy || !!ageRestriction;
+          const disabledReason = contraindication
+            || (isDisabledByPregnancy ? 'Not recommended in pregnancy' : ageRestriction);
 
           // Determine which concentration rows to show
           const isPlainDrug = !drug.availableEpiRatios || drug.availableEpiRatios.length === 0;
@@ -429,10 +521,19 @@ export default function LocalAnesthesiaCalculator({
                       {drug.name}
                     </h3>
                     <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                      {mrd.maxDosePerKg}mg/kg (max {mrd.absoluteMax}mg)
+                      {mrd.maxDosePerKg == null
+                        ? `max ${mrd.absoluteMax}mg`
+                        : `${mrd.maxDosePerKg}mg/kg (max ${mrd.absoluteMax}mg)`}
                       {isPediatric && <span className={isDarkMode ? 'text-teal-400' : 'text-teal-600'}> — {mrdStandard === 'aapd' ? 'AAPD' : 'FDA'}</span>}
-                      {' · '}{drug.carpuleSize}mL
+                      {' · '}{drug.unit === 'mL'
+                        ? `${drug.vialSizesMl.join('/')}mL vial`
+                        : `${drug.carpuleSize}mL`}
                     </p>
+                    {drug.subtitle && (
+                      <p className={`text-[10px] italic ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                        {drug.subtitle}
+                      </p>
+                    )}
                     {(drug.onset || drug.duration) && (
                       <p className={`text-xs ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
                         {drug.onset && <span>Onset: {drug.onset}</span>}
@@ -477,6 +578,36 @@ export default function LocalAnesthesiaCalculator({
                     </span>
                     <span className="font-mono whitespace-nowrap">{totalMg.toFixed(0)} / {metHbCap.toFixed(0)} mg · {metHbPercent.toFixed(0)}%</span>
                   </div>
+                </div>
+              )}
+
+              {/* What elapsed time has done to this drug, where it does anything */}
+              {fromBurden && fromBurden.decays && adjustedMg < totalMg - 0.05 && (
+                <div className={`mb-2 text-[11px] flex items-center gap-1.5 ${
+                  isDarkMode ? 'text-slate-400' : 'text-slate-500'
+                }`}>
+                  <Clock className="w-3 h-3 flex-shrink-0" />
+                  <span className="font-mono">{totalMg.toFixed(0)}mg</span> given,
+                  <span className="font-mono"> {adjustedMg.toFixed(0)}mg</span> estimated still aboard
+                  {' '}(t&frac12; {drug.halfLifeMin} min)
+                </div>
+              )}
+              {fromBurden && drug.noDecay && (
+                <div className={`mb-2 text-[11px] flex items-center gap-1.5 ${
+                  isDarkMode ? 'text-slate-400' : 'text-slate-500'
+                }`}>
+                  <Clock className="w-3 h-3 flex-shrink-0" />
+                  <span className="font-mono">{totalMg.toFixed(0)}mg</span> given - {drug.noDecayReason}
+                </div>
+              )}
+              {/* With rounds in play the counter shows one round, so say the appointment
+                  total for a drug that has no decay line of its own to carry it. */}
+              {fromBurden && rounds.length > 1 && !drug.noDecay && adjustedMg >= totalMg - 0.05 && (
+                <div className={`mb-2 text-[11px] flex items-center gap-1.5 ${
+                  isDarkMode ? 'text-slate-400' : 'text-slate-500'
+                }`}>
+                  <Clock className="w-3 h-3 flex-shrink-0" />
+                  <span className="font-mono">{totalMg.toFixed(0)}mg</span> given across the appointment
                 </div>
               )}
 
@@ -527,6 +658,20 @@ export default function LocalAnesthesiaCalculator({
           );
         })}
       </div>
+
+      {/* A later round, for a case long enough that elimination matters */}
+      <button
+        onClick={addRound}
+        disabled={addedDrugs.length === 0}
+        className={`w-full py-3 rounded-xl font-medium transition-all btn-press focus:outline-none focus:ring-2 focus:ring-blue-500/50 ${
+          addedDrugs.length === 0
+            ? isDarkMode ? 'bg-blue-500/5 text-blue-400/40 border border-blue-500/15 cursor-not-allowed' : 'bg-blue-50/50 text-blue-400 border border-blue-200/50 cursor-not-allowed'
+            : isDarkMode ? 'bg-blue-500/10 text-blue-400 border border-blue-500/30 hover:bg-blue-500/20' : 'bg-blue-50 text-blue-600 border border-blue-200 hover:bg-blue-100'
+        }`}
+      >
+        <Clock className="w-4 h-4 inline mr-2" />
+        Add a later round
+      </button>
 
       {/* Clear All */}
       <button
