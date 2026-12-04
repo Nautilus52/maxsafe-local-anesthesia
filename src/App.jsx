@@ -3,6 +3,10 @@ import { Shield, AlertTriangle, Moon, Sun, RefreshCw, Info } from 'lucide-react'
 import GlobalSettings from './components/GlobalSettings';
 import LocalAnesthesiaCalculator from './components/LocalAnesthesiaCalculator';
 
+// Most patients here are weighed in pounds, so that is what the form opens on.
+const DEFAULT_WEIGHT = 150;
+const DEFAULT_WEIGHT_UNIT = 'lbs';
+
 function App() {
   // Theme state - check localStorage or system preference
   const [isDarkMode, setIsDarkMode] = useState(() => {
@@ -12,11 +16,15 @@ function App() {
   });
 
   // Global state
-  const [weight, setWeight] = useState(70);
-  const [weightUnit, setWeightUnit] = useState('kg');
+  const [weight, setWeight] = useState(DEFAULT_WEIGHT);
+  const [weightUnit, setWeightUnit] = useState(DEFAULT_WEIGHT_UNIT);
   const [isCardiac, setIsCardiac] = useState(false);
   const [isPregnant, setIsPregnant] = useState(false);
   const [resetKey, setResetKey] = useState(0);
+  // Reset asks before it wipes, but it cannot ask with window.confirm: a sandboxed frame
+  // without allow-modals ignores the call and returns false, which silently turned the
+  // whole button into a no-op. One click arms it, a second within a few seconds does it.
+  const [resetArmed, setResetArmed] = useState(false);
 
   // Pediatric mode state
   const [patientType, setPatientType] = useState('adult'); // 'adult' | 'pediatric'
@@ -44,19 +52,29 @@ function App() {
 
   // Reset all data (resetKey increment triggers child state resets)
   const handleReset = () => {
-    if (confirm('Reset all patient data?')) {
-      setWeight(70);
-      setWeightUnit('kg');
-      setIsCardiac(false);
-      setIsPregnant(false);
-      setPatientType('adult');
-      setAgeYears(6);
-      setMrdStandard('aapd');
-      setHepaticStatus('none');
-      setRenalImpairment(false);
-      setResetKey(k => k + 1);
+    if (!resetArmed) {
+      setResetArmed(true);
+      return;
     }
+    setResetArmed(false);
+    setWeight(DEFAULT_WEIGHT);
+    setWeightUnit(DEFAULT_WEIGHT_UNIT);
+    setIsCardiac(false);
+    setIsPregnant(false);
+    setPatientType('adult');
+    setAgeYears(6);
+    setMrdStandard('aapd');
+    setHepaticStatus('none');
+    setRenalImpairment(false);
+    setResetKey(k => k + 1);
   };
+
+  // An armed reset disarms itself rather than waiting indefinitely to be clicked
+  useEffect(() => {
+    if (!resetArmed) return undefined;
+    const t = setTimeout(() => setResetArmed(false), 4000);
+    return () => clearTimeout(t);
+  }, [resetArmed]);
 
   // Toggle theme
   const toggleTheme = () => {
@@ -109,15 +127,23 @@ function App() {
               </button>
               <button
                 onClick={handleReset}
-                className={`p-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 ${
-                  isDarkMode
-                    ? 'hover:bg-or-dark-700'
-                    : 'hover:bg-slate-200'
+                onBlur={() => setResetArmed(false)}
+                className={`rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 flex items-center gap-1.5 ${
+                  resetArmed
+                    ? isDarkMode
+                      ? 'px-2.5 py-2 bg-red-500/15 text-red-400 border border-red-500/40'
+                      : 'px-2.5 py-2 bg-red-50 text-red-600 border border-red-300'
+                    : isDarkMode
+                      ? 'p-2 hover:bg-or-dark-700'
+                      : 'p-2 hover:bg-slate-200'
                 }`}
-                aria-label="Reset all data"
-                title="Reset all data"
+                aria-label={resetArmed ? 'Confirm reset of all patient data' : 'Reset all data'}
+                title={resetArmed ? 'Click again to reset' : 'Reset all data'}
               >
-                <RefreshCw className={`w-5 h-5 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`} />
+                <RefreshCw className={`w-5 h-5 ${
+                  resetArmed ? '' : isDarkMode ? 'text-slate-400' : 'text-slate-600'
+                }`} />
+                {resetArmed && <span className="text-xs font-semibold">Reset?</span>}
               </button>
             </div>
           </div>

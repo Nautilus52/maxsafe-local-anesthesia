@@ -20,12 +20,21 @@ const WEIGHT_FOR_AGE = [
   { minMonths: 144, maxMonths: 215, min: 25, max: 100 },
 ];
 
+// Elimination half-lives in minutes, used ONLY by the time-adjusted burden estimate
+// (see remainingFraction). Each is the SLOW end of the range this file already records in
+// the `halfLife` string, because a longer half-life decays less and is therefore the
+// conservative choice for a figure whose error direction matters.
+//
+// A drug with no `halfLifeMin` never decays. That is deliberate: an unknown half-life must
+// not silently become "it has all gone".
 export const LOCAL_ANESTHETICS = [
   {
     id: 'lidocaine-2-epi-100k',
     name: 'Lidocaine 2%',
     epiRatio: '1:100,000',
     concentration: 20, // mg/mL (2% = 20mg/mL)
+    // 120 min: the slow end of the 1.5-2 h elimination half-life, confirmed by the author.
+    halfLifeMin: 120,
     // Adult defaults (backward compatible)
     maxDosePerKg: 7,
     absoluteMax: 500,
@@ -62,6 +71,7 @@ export const LOCAL_ANESTHETICS = [
     onset: '1-9 min',
     duration: '1-2 hrs',
     halfLife: '44 min',
+    halfLifeMin: 44,
     mrd: {
       adult:   { maxDosePerKg: 7.0, absoluteMax: 500 },
       pedAAPD: { maxDosePerKg: 7.0, absoluteMax: 500 },
@@ -78,6 +88,7 @@ export const LOCAL_ANESTHETICS = [
   {
     id: 'bupivacaine-05-epi-200k',
     name: 'Bupivacaine 0.5%',
+    family: 'bupivacaine',
     epiRatio: '1:200,000',
     concentration: 5,
     maxDosePerKg: 2,
@@ -89,6 +100,7 @@ export const LOCAL_ANESTHETICS = [
     onset: '2-10 min',
     duration: 'up to 7 hrs',
     halfLife: '2.7 hrs',
+    halfLifeMin: 162,          // 2.7 h
     mrd: {
       adult:   { maxDosePerKg: 2.0, absoluteMax: 90 },
       pedAAPD: { maxDosePerKg: 1.3, absoluteMax: 90 },
@@ -117,6 +129,7 @@ export const LOCAL_ANESTHETICS = [
     onset: '0.5-4 min',
     duration: '20-40 min',
     halfLife: '1.9-3.2 hrs',
+    halfLifeMin: 192,          // 3.2 h, the slow end of the recorded range
     mrd: {
       adult:   { maxDosePerKg: 6.6, absoluteMax: 400 },
       pedAAPD: { maxDosePerKg: 4.4, absoluteMax: 300 },
@@ -147,6 +160,7 @@ export const LOCAL_ANESTHETICS = [
     onset: '2-3 min',
     duration: '20 min - 2.5 hrs',
     halfLife: '1.6 hrs',
+    halfLifeMin: 96,           // 1.6 h
     // SYSTEMIC (LAST) ceilings only — methemoglobinemia is handled separately (see below) and is
     // never folded in here. FDA systemic label = 8 mg/kg / 600 mg, applied across ages (min(mg/kg*wt,
     // cap) naturally lowers the absolute limit in small children, so no child>adult inversion). AAPD
@@ -177,6 +191,75 @@ export const LOCAL_ANESTHETICS = [
       fda:  { minAgeMonths: 12 },  // Restricted <1yr (methemoglobinemia risk in infants)
       aapd: { minAgeMonths: 12 },  // Restricted <1yr
     }
+  },
+  {
+    // EXPAREL (bupivacaine liposome injectable suspension), FDA label rev. 11/2023.
+    //
+    // Deliberately a SEPARATE drug from bupivacaine HCl rather than a concentration of it.
+    // The label forbids treating them as the same substance: "EXPAREL is not substitutable
+    // with other bupivacaine products even if the strength is the same. Therefore, it is not
+    // possible to convert a dose from other bupivacaine products to an EXPAREL dose and vice
+    // versa" (PI 2.1), and its milligrams are bupivacaine FREE BASE, not HCl salt - 100 mg
+    // bupivacaine HCl contains 88.6 mg free base (PI 11). So the two get separate
+    // denominators, and their fractions add, which is what the additive-toxicity statement
+    // in PI 7 calls for.
+    id: 'exparel-13-liposomal',
+    name: 'Exparel 1.3%',
+    family: 'bupivacaine',
+    subtitle: 'bupivacaine liposome',
+    epiRatio: 'Plain',
+    concentration: 13.3,       // mg/mL (PI 3)
+    epiConcentration: 0,
+    // Drawn from a single-dose vial, not a carpule, so the counter steps in mL (PI 3:
+    // 266 mg/20 mL and 133 mg/10 mL vials).
+    unit: 'mL',
+    unitStep: 1,               // mL per press
+    carpuleSize: 1,            // mL per step, so the shared volume math needs no special case
+    vialSizesMl: [10, 20],
+    // Backward-compatible adult fields (see mrd below for the authoritative figures)
+    maxDosePerKg: null,
+    absoluteMax: 266,
+    color: 'rose',
+    category: 'amide',
+    onset: '~10-30 min',
+    duration: 'up to 72 hrs',
+    // NOT decayed by the time-adjusted estimate. Exparel is a sustained-release depot: the
+    // bupivacaine released from it "has a different pharmacokinetic and systemic profile
+    // relative to other bupivacaine products" (PI 11), and the label says to avoid additional
+    // local anesthetic for 96 hours afterwards (PI 5.2, 7). Its contribution therefore
+    // persists past the whole appointment and must never shrink with elapsed time.
+    noDecay: true,
+    noDecayReason: 'Sustained release - exposure persists for days (PI 5.2, 11)',
+    mrd: {
+      // Adults: a flat ceiling with no mg/kg figure in the label at all (PI 2.2), so
+      // maxDosePerKg is null and getEffectiveMaxMg returns the cap regardless of weight.
+      adult:   { maxDosePerKg: null, absoluteMax: 266 },
+      // Ages 6 to <17: 4 mg/kg up to a maximum of 266 mg (PI 2.2).
+      pedFDA:  { maxDosePerKg: 4.0,  absoluteMax: 266 },
+      // AAPD publishes no Exparel dose; the FDA pediatric figure is used in both modes.
+      pedAAPD: { maxDosePerKg: 4.0,  absoluteMax: 266 },
+    },
+    availableEpiRatios: [],
+    defaultEpiRatio: null,
+    // Not recommended in pregnancy (PI 5.2) - a hard block, not an epinephrine adjustment.
+    contraindications: {
+      pregnant: 'Not recommended in pregnant patients (PI 5.2)',
+    },
+    // Sequencing rules from the label. These are not dose ceilings and take no part in the
+    // fraction sum; they are surfaced as warnings when the relevant drugs are both present.
+    sequencing: {
+      bupivacaineRatioMax: 2,  // mg bupivacaine HCl : mg Exparel must not exceed 1:2 (PI 2.5, 7)
+      nonBupivacaineDelayMin: 20, // Exparel follows lidocaine/other non-bupivacaine LA by >=20 min (PI 2.5, 7)
+      avoidFurtherLaHours: 96, // avoid additional local anesthetic for 96 h afterwards (PI 5.2, 7)
+    },
+    pediatric: {
+      // Infiltration is established for ages 6 and older; not recommended under 6 (PI 1, 5.2, 8.4).
+      fda:  { minAgeMonths: 72 },
+      aapd: { minAgeMonths: 72 },
+      warnings: {
+        general: 'Single administration only (PI 2.1). Avoid additional local anesthetic within 96 hours (PI 5.2).',
+      },
+    }
   }
 ];
 
@@ -193,9 +276,22 @@ export const EPINEPHRINE_LIMITS = {
  * Check if a drug is available for the given age.
  * Uses the stricter of FDA and AAPD restrictions (higher minAgeMonths).
  */
-export function isDrugAvailable(drug, ageMonths) {
+export function isDrugAvailable(drug, ageMonths, context = {}) {
   const minAge = Math.max(drug.pediatric.fda.minAgeMonths, drug.pediatric.aapd.minAgeMonths);
-  return ageMonths >= minAge;
+  if (ageMonths < minAge) return false;
+  return !getContraindication(drug, context);
+}
+
+/**
+ * A label contraindication that blocks the drug outright for this patient, or null.
+ * Separate from the age floor and from epinephrine limits: pregnancy lowers the epi cap for
+ * every drug, but for Exparel the label withholds the drug itself (PI 5.2).
+ */
+export function getContraindication(drug, context = {}) {
+  const ci = drug.contraindications;
+  if (!ci) return null;
+  if (ci.pregnant && context.isPregnant) return ci.pregnant;
+  return null;
 }
 
 /**
@@ -226,6 +322,35 @@ export function getEffectiveMrd(drug, patientType, mrdStandard) {
   }
   const key = mrdStandard === 'aapd' ? 'pedAAPD' : 'pedFDA';
   return drug.mrd[key];
+}
+
+/**
+ * The systemic-LAST denominator in milligrams: the most of this drug this patient may have
+ * in one appointment.
+ *
+ * This is the single place that turns an MRD into a number. A drug whose maxDosePerKg is
+ * null is CAP-ONLY - the label gives a flat ceiling and no mg/kg figure, as Exparel does for
+ * adults (PI 2.2) - so weight does not enter and the cap is returned as it stands.
+ */
+export function getEffectiveMaxMg(drug, patientType, mrdStandard, weightKg) {
+  const mrd = getEffectiveMrd(drug, patientType, mrdStandard);
+  if (mrd.maxDosePerKg == null) return mrd.absoluteMax;
+  if (!weightKg || weightKg <= 0) return 0;
+  return Math.min(mrd.maxDosePerKg * weightKg, mrd.absoluteMax);
+}
+
+/**
+ * The fraction of a dose still aboard after `minutesElapsed`, by first-order elimination.
+ *
+ * Returns 1 - no decay at all - for a drug marked noDecay and for a drug with no recorded
+ * half-life. Both defaults err the same way: toward counting the whole dose.
+ */
+export function remainingFraction(drug, minutesElapsed) {
+  if (!drug || drug.noDecay) return 1;
+  const halfLife = drug.halfLifeMin;
+  if (!halfLife || halfLife <= 0) return 1;
+  if (!minutesElapsed || minutesElapsed <= 0) return 1;
+  return Math.pow(0.5, minutesElapsed / halfLife);
 }
 
 /**
